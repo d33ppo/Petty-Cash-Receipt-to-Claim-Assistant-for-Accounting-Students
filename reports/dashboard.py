@@ -1,28 +1,41 @@
 from __future__ import annotations
 
 from collections import Counter
+import base64
 from datetime import datetime
 from html import escape
 from pathlib import Path
 
 from extraction.schema import DashboardInsights, ProcessedReceipt
-from reports.charts import category_totals
+from reports.charts import category_totals, generate_trend_chart
 
 
 def generate_dashboard_html(
     receipts: list[ProcessedReceipt],
     output_path: str | Path,
+    starting_float: float | None = None,
     ai_insights: DashboardInsights | None = None,
 ) -> str:
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-    html = build_dashboard_html(receipts, ai_insights=ai_insights)
+    html = build_dashboard_html(
+        receipts,
+        output_path=output_path,
+        starting_float=starting_float,
+        ai_insights=ai_insights,
+    )
     Path(output_path).write_text(html, encoding="utf-8")
     return str(output_path)
 
 
-def build_dashboard_html(receipts: list[ProcessedReceipt], ai_insights: DashboardInsights | None = None) -> str:
+def build_dashboard_html(
+    receipts: list[ProcessedReceipt],
+    output_path: str | Path,
+    starting_float: float | None = None,
+    ai_insights: DashboardInsights | None = None,
+) -> str:
     total_receipts = len(receipts)
     total_amount = sum(receipt.claim.amount_myr or 0 for receipt in receipts)
+    float_status_html = build_float_status_html(starting_float, total_amount)
     known_amounts = [receipt.claim.amount_myr for receipt in receipts if receipt.claim.amount_myr is not None]
     average_amount = total_amount / len(known_amounts) if known_amounts else 0
     totals = category_totals(receipts)
@@ -38,6 +51,15 @@ def build_dashboard_html(receipts: list[ProcessedReceipt], ai_insights: Dashboar
     rows = "\n".join(build_receipt_row(index, receipt) for index, receipt in enumerate(receipts, start=1))
     guidance_cards = build_receipt_guidance_cards(receipts)
     missing_html = build_missing_fields_html(missing_counter)
+    trend_chart_path = generate_trend_chart(
+        [receipt.claim for receipt in receipts],
+        Path(output_path).parent / "spending_trend.png",
+    )
+    trend_chart_html = chart_image_html(
+        trend_chart_path,
+        "Daily spending trend",
+        "No dated receipt totals were detected yet.",
+    )
 
     return f"""<!doctype html>
 <html lang="en">
@@ -78,6 +100,7 @@ def build_dashboard_html(receipts: list[ProcessedReceipt], ai_insights: Dashboar
     .grid {{ display: grid; gap: 16px; }}
     .kpis {{ grid-template-columns: repeat(5, minmax(0, 1fr)); }}
     .two {{ grid-template-columns: minmax(0, 1.25fr) minmax(320px, .75fr); align-items: start; }}
+    .three {{ grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: start; }}
     .panel {{
       background: var(--panel);
       border: 1px solid var(--line);
@@ -100,6 +123,7 @@ def build_dashboard_html(receipts: list[ProcessedReceipt], ai_insights: Dashboar
     .insight.warn {{ border-left-color: var(--amber); background: #fff8eb; }}
     .insight.bad {{ border-left-color: var(--red); background: #fff2f0; }}
     .chart svg {{ width: 100%; height: auto; display: block; }}
+    .chart-image {{ width: 100%; height: auto; display: block; border-radius: 8px; border: 1px solid var(--line); background: #fff; }}
     .review-meter {{
       display: grid;
       grid-template-columns: 132px 1fr;
@@ -168,10 +192,48 @@ def build_dashboard_html(receipts: list[ProcessedReceipt], ai_insights: Dashboar
       padding: 13px;
       background: #fbfdff;
     }}
+    .receipt-image-strip {{
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+      margin: 10px 0 12px;
+    }}
+    .receipt-image-frame {{
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      overflow: hidden;
+      background: white;
+    }}
+    .receipt-image-label {{
+      padding: 6px 8px;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: .04em;
+      color: var(--muted);
+      border-bottom: 1px solid var(--line);
+      background: #f8fafc;
+    }}
+    .receipt-image {{
+      display: block;
+      width: 100%;
+      height: 180px;
+      object-fit: contain;
+      background: #f8fafc;
+    }}
+    .receipt-image-placeholder {{
+      display: grid;
+      place-items: center;
+      min-height: 180px;
+      color: var(--muted);
+      background: #f8fafc;
+      font-size: 13px;
+    }}
     .receipt-card ul {{ margin: 8px 0 0 18px; padding: 0; }}
     .footer {{ color: var(--muted); font-size: 12px; margin-top: 18px; }}
     @media (max-width: 900px) {{
-      .kpis, .two {{ grid-template-columns: 1fr; }}
+      .kpis, .two, .three {{ grid-template-columns: 1fr; }}
+      .receipt-image-strip {{ grid-template-columns: 1fr; }}
       main {{ padding: 16px; }}
       header {{ padding: 22px 18px; }}
     }}
@@ -183,6 +245,8 @@ def build_dashboard_html(receipts: list[ProcessedReceipt], ai_insights: Dashboar
     <p>Readable session report for accounting students and petty cash custodians. This dashboard prepares claim information for human review; it does not approve or reject claims.</p>
   </header>
   <main>
+    {float_status_html}
+
     <section class="grid kpis">
       {kpi("Receipts", str(total_receipts), "Images processed")}
       {kpi("Claimed total", money(total_amount), "Detected RM amounts")}
@@ -191,10 +255,14 @@ def build_dashboard_html(receipts: list[ProcessedReceipt], ai_insights: Dashboar
       {kpi("Need review", str(needs_review_count), "Receipts with missing or uncertain data")}
     </section>
 
-    <section class="grid two" style="margin-top:16px">
+    <section class="grid three" style="margin-top:16px">
       <div class="panel">
         <h2>Category Spending Diagram</h2>
         <div class="chart">{category_bar_svg(totals)}</div>
+      </div>
+      <div class="panel">
+        <h2>Daily Spending Trend</h2>
+        {trend_chart_html}
       </div>
       <div class="panel">
         <h2>Review Status</h2>
@@ -281,6 +349,31 @@ def money(value: float) -> str:
     return f"RM {value:,.2f}"
 
 
+def build_float_status_html(starting_float: float | None, total_claimed_amount: float) -> str:
+    if starting_float is None:
+        return (
+            '<section class="panel" style="margin-top:16px">'
+            '<h2>Petty Cash Float Status</h2>'
+            '<p class="muted">Set starting float with /float &lt;amount&gt;</p>'
+            '</section>'
+        )
+
+    remaining_balance = starting_float - total_claimed_amount
+    threshold = starting_float * 0.2
+    warning_banner = (
+        '<div class="insight warn">Top-up recommended</div>' if remaining_balance < threshold else ""
+    )
+    return f"""<section class="panel" style="margin-top:16px">
+  <h2>Petty Cash Float Status</h2>
+  {warning_banner}
+  <div class="grid three" style="margin-top:12px">
+    {kpi("Starting Float", money(starting_float), "Amount set with /float")}
+    {kpi("Total Claimed", money(total_claimed_amount), "Current receipts in session")}
+    {kpi("Remaining Balance", money(remaining_balance), "Starting float minus total claimed")}
+  </div>
+</section>"""
+
+
 def needs_human_review(receipt: ProcessedReceipt) -> bool:
     return bool(receipt.claim.missing_fields) or receipt.claim.confidence != "High" or category_needs_review(receipt)
 
@@ -321,6 +414,13 @@ def category_bar_svg(totals: dict[str, float]) -> str:
             f'<text x="{left + bar_width + 10:.1f}" y="{y + 20}" font-size="13" fill="#667085">{money(value)}</text>'
         )
     return f'<svg viewBox="0 0 {width} {height}" role="img" aria-label="Category spending bar chart">{"".join(rows)}</svg>'
+
+
+def chart_image_html(chart_path: str | None, title: str, fallback_text: str) -> str:
+    src = image_data_uri(chart_path)
+    if src is None:
+        return f'<p class="muted">{escape(fallback_text)}</p>'
+    return f'<img class="chart-image" src="{src}" alt="{escape(title)}" />'
 
 
 def build_insights(
@@ -401,9 +501,11 @@ def build_receipt_guidance_cards(receipts: list[ProcessedReceipt]) -> str:
         claim = receipt.claim
         checklist = claim.ai_review_checklist or ["Compare this row with the original receipt before submission."]
         flags = claim.ai_risk_flags or ["No extra AI warning for this receipt."]
+        image_strip = build_image_strip(receipt)
         cards.append(
             f"""<div class="receipt-card">
   <h3>Receipt {index}: {escape(claim.merchant)}</h3>
+  {image_strip}
   <p><strong>Purpose:</strong> {escape(claim.ai_suggested_purpose or claim.description)}</p>
   <p><strong>Category reason:</strong> {escape(claim.ai_category_reason)}</p>
   <p><strong>Student note:</strong> {escape(claim.ai_student_explanation)}</p>
@@ -414,6 +516,50 @@ def build_receipt_guidance_cards(receipts: list[ProcessedReceipt]) -> str:
 </div>"""
         )
     return "\n".join(cards)
+
+
+def build_image_strip(receipt: ProcessedReceipt) -> str:
+    images = [
+        ("Original", receipt.original_image_path),
+        ("Preprocessed for OCR", receipt.preprocessed_image_path),
+        ("OCR regions", receipt.annotated_image_path),
+    ]
+    frames: list[str] = []
+    for caption, path in images:
+        src = image_data_uri(path)
+        if src is None:
+            frames.append(
+                f'''<div class="receipt-image-frame">
+  <div class="receipt-image-label">{escape(caption)}</div>
+  <div class="receipt-image-placeholder">Image unavailable</div>
+</div>'''
+            )
+            continue
+        frames.append(
+            f'''<div class="receipt-image-frame">
+  <div class="receipt-image-label">{escape(caption)}</div>
+  <img src="{src}" alt="{escape(caption)}" class="receipt-image" />
+</div>'''
+        )
+    return f'<div class="receipt-image-strip">{"".join(frames)}</div>'
+
+
+def image_data_uri(path: str | Path | None) -> str | None:
+    if not path:
+        return None
+    image_path = Path(path)
+    if not image_path.exists():
+        return None
+    suffix = image_path.suffix.lower()
+    mime_type = {
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".png": "image/png",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+    }.get(suffix, "image/png")
+    data = base64.b64encode(image_path.read_bytes()).decode("ascii")
+    return f"data:{mime_type};base64,{data}"
 
 
 def insight(text: str, level: str = "good") -> str:

@@ -7,10 +7,12 @@ from uuid import uuid4
 
 from config import Settings
 from cv.annotate import annotate_ocr_regions
+from cv.layout_check import check_signature_region
 from cv.preprocess import load_image, preprocess_for_ocr, resize_large_image, save_image
 from cv.quality import evaluate_quality
 from extraction.llm_client import build_llm_client
 from extraction.rule_based import extract_receipt_claim
+from extraction.status import compute_claim_status
 from extraction.schema import ProcessedReceipt
 from ocr.engine import get_ocr_engine
 
@@ -20,6 +22,7 @@ def process_receipt_image(
     output_dir: str | Path,
     settings: Settings,
     fallback_ocr_text: Optional[str] = None,
+    voucher_amount: Optional[float] = None,
 ) -> ProcessedReceipt:
     image_path = Path(image_path)
     output_dir = Path(output_dir)
@@ -28,6 +31,11 @@ def process_receipt_image(
     original = load_image(image_path)
     resized = resize_large_image(original)
     quality = evaluate_quality(resized)
+    signature_check = None
+    signature_present = None
+    if settings.signature_check_enabled:
+        signature_check = check_signature_region(resized)
+        signature_present = signature_check.get("signature_present")
 
     preprocessed = preprocess_for_ocr(original)
     stem = f"{image_path.stem}_{uuid4().hex[:8]}"
@@ -55,8 +63,22 @@ def process_receipt_image(
     result = ProcessedReceipt(
         claim=claim,
         quality=quality,
+        original_image_path=str(image_path),
         annotated_image_path=annotated_path,
         preprocessed_image_path=preprocessed_path,
+        status={
+            **compute_claim_status(
+                claim,
+                quality,
+                voucher_amount=voucher_amount,
+                signature_present=signature_present,
+            ),
+            **(
+                {"signature_check": signature_check}
+                if signature_check is not None
+                else {}
+            ),
+        },
     )
 
     with (output_dir / f"{stem}_result.json").open("w", encoding="utf-8") as file:

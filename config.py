@@ -20,6 +20,7 @@ class Settings:
     openai_compatible_model: str
     temp_dir: Path
     retain_receipts: bool
+    signature_check_enabled: bool
 
 
 def load_settings() -> Settings:
@@ -39,4 +40,5 @@ def load_settings() -> Settings:
         openai_compatible_model=os.getenv("OPENAI_COMPATIBLE_MODEL", ""),
         temp_dir=temp_dir,
         retain_receipts=os.getenv("RETAIN_RECEIPTS", "false").strip().lower() in {"1", "true", "yes"},
+        signature_check_enabled=os.getenv("SIGNATURE_CHECK_ENABLED", "false").strip().lower() in {"1", "true", "yes"},
     )

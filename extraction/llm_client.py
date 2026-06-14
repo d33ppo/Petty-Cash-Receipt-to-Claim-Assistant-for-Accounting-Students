@@ -53,6 +53,7 @@ class OpenAICompatibleClient(LLMClient):
                 "Currency is RM/MYR.",
                 "Do not approve or reject claims.",
                 "Write for Malaysian accounting students in simple language.",
+                "You must populate ai_category_reason, ai_review_checklist, ai_student_explanation, ai_suggested_purpose, and ai_risk_flags with meaningful content based on the OCR text. Do not leave them empty or generic.",
             ],
             "required_json_keys": [
                 "merchant",
@@ -87,6 +88,7 @@ class OpenAICompatibleClient(LLMClient):
                         {"role": "user", "content": json.dumps(prompt)},
                     ],
                     "temperature": 0,
+                    "response_format": {"type": "json_object"},
                 },
                 timeout=20,
             )
@@ -188,6 +190,11 @@ def strip_json_fences(content: str) -> str:
         content = content.strip("`")
         if content.lower().startswith("json"):
             content = content[4:]
+    content = content.strip()
+    start = content.find("{")
+    end = content.rfind("}")
+    if start != -1 and end != -1:
+        content = content[start:end + 1]
     return content.strip()
 
 

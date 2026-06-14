@@ -73,6 +73,14 @@ def extract_receipt_claim(ocr_text: str, source_file: str = "") -> ReceiptClaim:
 
     claim.missing_fields = missing_fields(claim)
     claim.confidence = confidence_level(claim)
+    claim.field_confidence = {
+        field: "missing"
+        if field in claim.missing_fields
+        else "low"
+        if claim.confidence == "Low"
+        else "high"
+        for field in ("date", "amount_myr", "merchant", "receipt_no", "payment_method", "category")
+    }
     return claim
 
 

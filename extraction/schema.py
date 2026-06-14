@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Optional
+from typing import Optional, Any
 
 from pydantic import BaseModel, Field
 
@@ -33,6 +33,7 @@ class ReceiptClaim(BaseModel):
     description: str = "Needs review"
     category: str = "Miscellaneous"
     confidence: str = "Low"
+    field_confidence: dict[str, str] = Field(default_factory=dict)
     missing_fields: list[str] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
     ai_category_reason: str = ""
@@ -42,6 +43,22 @@ class ReceiptClaim(BaseModel):
     ai_risk_flags: list[str] = Field(default_factory=list)
     source_file: str = ""
     ocr_text: str = ""
+
+    def readiness_score(self, quality_warnings: list[str]) -> int:
+        score = 100
+        score -= len(self.missing_fields) * 20
+        if self.confidence == "Low":
+            score -= 15
+        if quality_warnings:
+            score -= 10
+        return max(0, score)
+
+    def readiness_label(self, score: int) -> str:
+        if score >= 80:
+            return "Ready to submit"
+        if score >= 50:
+            return "Needs minor fixes"
+        return "Needs review"
 
     def amount_display(self) -> str:
         return f"RM {self.amount_myr:.2f}" if self.amount_myr is not None else "Needs review"
@@ -69,9 +86,11 @@ class ReceiptClaim(BaseModel):
 class ProcessedReceipt(BaseModel):
     claim: ReceiptClaim
     quality: QualityReport
+    original_image_path: Optional[str] = None
     annotated_image_path: Optional[str] = None
     preprocessed_image_path: Optional[str] = None
     created_at: str = Field(default_factory=lambda: datetime.utcnow().isoformat(timespec="seconds") + "Z")
+    status: Optional[dict[str, Any]] = None
 
 
 class DashboardInsights(BaseModel):
