@@ -9,7 +9,8 @@ from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes, Messa
 from config import load_settings
 from extraction.llm_client import build_llm_client
 from extraction.status import compute_claim_status
-from processor import process_receipt_image
+from extraction.voucher import looks_like_receipt_not_voucher
+from processor import process_receipt_image, process_voucher_image
 from reports.charts import category_totals, generate_spending_chart
 from reports.dashboard import generate_dashboard_html
 from reports.export_csv import export_claims_csv
@@ -219,6 +220,52 @@ async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     chat_id = update.effective_chat.id
     session = session_store.get(chat_id)
     await message.chat.send_action(ChatAction.UPLOAD_PHOTO)
+    if session.expecting_voucher:
+        session.expecting_voucher = False
+        try:
+            image_path = await download_image(update, context, session.image_dir)
+        except ValueError as exc:
+            await message.reply_text(str(exc))
+            return
+        await message.reply_text("Processing voucher image...")
+        try:
+            voucher_result = process_voucher_image(image_path, session.output_dir, settings)
+        except Exception as exc:
+            await message.reply_text(f"Could not process this voucher: {exc}")
+            return
+        ocr_text = voucher_result.get("ocr_text", "")
+        if looks_like_receipt_not_voucher(ocr_text):
+            await message.reply_text(
+                "⚠️ This looks like a receipt, not a petty cash voucher. "
+                "Please send a photo of the voucher form, or use /voucher <amount> to type the amount instead."
+            )
+            return
+        voucher_amount = voucher_result.get("voucher_amount")
+        if voucher_amount is None:
+            hint = ""
+            quality = voucher_result.get("quality")
+            if quality and quality.warnings:
+                hint = " Possible cause: " + ", ".join(quality.warnings) + "."
+            await message.reply_text(
+                "Could not detect an amount on the voucher." + hint +
+                " Try /voucher <amount> instead, or a clearer photo."
+            )
+            return
+        receipt = session.receipts[-1]
+        signature_present = None
+        if receipt.status:
+            signature_check = receipt.status.get("signature_check")
+            if isinstance(signature_check, dict):
+                signature_present = signature_check.get("signature_present")
+        receipt.status = compute_claim_status(
+            receipt.claim,
+            receipt.quality,
+            voucher_amount=voucher_amount,
+            signature_present=signature_present,
+        )
+        await message.reply_text(f"Voucher amount detected: RM {voucher_amount:.2f}")
+        await message.reply_text(format_receipt_result(receipt))
+        return
 
     try:
         image_path = await download_image(update, context, session.image_dir)
@@ -322,7 +369,7 @@ def format_receipt_result(result) -> str:
         + "\n\n"
         "✓ Verified: "
         + verified_line
-        + "\n\n💡 To check voucher match: reply to this message with /voucher <amount>"
+        + "\n\n💡 To check voucher match: send /voucher <amount>, or /voucher_image followed by a photo of the voucher"
         + "\n\n⚠️ This assistant prepares data for human review only. It does not approve or reject claims."
     )
 
@@ -367,6 +414,16 @@ async def voucher(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         signature_present=signature_present,
     )
     await message.reply_text(format_receipt_result(receipt))
+
+async def voucher_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.message
+    chat_id = update.effective_chat.id
+    session = session_store.get(chat_id)
+    if not session.receipts:
+        await message.reply_text("No receipts in this session yet. Send a receipt image first.")
+        return
+    session.expecting_voucher = True
+    await message.reply_text("Send the voucher photo now. I'll extract the amount and compare it with your last receipt.")
 
 async def check(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
@@ -445,6 +502,7 @@ def main() -> None:
     app.add_handler(CommandHandler("export", export))
     app.add_handler(CommandHandler("reset", reset))
     app.add_handler(CommandHandler("voucher", voucher))
+    app.add_handler(CommandHandler("voucher_image", voucher_image))
     app.add_handler(CommandHandler("check", check))
     app.add_handler(CommandHandler("claim", claim_packet))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, handle_image))

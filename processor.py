@@ -13,6 +13,7 @@ from cv.quality import evaluate_quality
 from extraction.llm_client import build_llm_client
 from extraction.rule_based import extract_receipt_claim
 from extraction.status import compute_claim_status
+from extraction.voucher import extract_voucher_amount
 from extraction.schema import ProcessedReceipt
 from ocr.engine import get_ocr_engine
 
@@ -85,3 +86,27 @@ def process_receipt_image(
         json.dump(result.model_dump(), file, indent=2, ensure_ascii=False)
 
     return result
+
+def process_voucher_image(
+    image_path: str | Path,
+    output_dir: str | Path,
+    settings: Settings,
+) -> dict:
+    image_path = Path(image_path)
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    original = load_image(image_path)
+    resized = resize_large_image(original)
+    quality = evaluate_quality(resized)
+    preprocessed = preprocess_for_ocr(original)
+    stem = f"{image_path.stem}_{uuid4().hex[:8]}_voucher"
+    preprocessed_path = save_image(output_dir / f"{stem}_preprocessed.png", preprocessed)
+    ocr_engine = get_ocr_engine(settings.ocr_engine, tesseract_cmd=settings.tesseract_cmd)
+    ocr_text, _, ocr_error = ocr_engine.extract(preprocessed_path)
+    voucher_amount = extract_voucher_amount(ocr_text) if ocr_text.strip() else None
+    return {
+        "voucher_amount": voucher_amount,
+        "ocr_text": ocr_text,
+        "ocr_error": ocr_error,
+        "quality": quality,
+    }

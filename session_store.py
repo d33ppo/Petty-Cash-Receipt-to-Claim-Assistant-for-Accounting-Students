@@ -16,6 +16,7 @@ class UserSession:
     starting_float: float | None = None
     receipt_message_ids: dict[int, int] = field(default_factory=dict)
     voucher_amounts: dict[int, float] = field(default_factory=dict)
+    expecting_voucher: bool = False
 
     @property
     def image_dir(self) -> Path:
