@@ -1,14 +1,20 @@
 """
 pettycash_gateway.py
 Telegram bot — PettyCash Check CV Skill
-Full workflow: voucher + receipt pair checking with session management.
+Features:
+- Single image flow (voucher then receipt separately)
+- Album flow (send both images at once)
+- PNG report card visual output
+- Hermes AI recommendation
+- Session management with CSV export
 WID3013 Practical CV Skill Assignment
 """
+import io
 import json
 import os
 import subprocess
 import csv
-import io
+import sys
 from pathlib import Path
 from datetime import datetime
 from dotenv import load_dotenv
@@ -24,16 +30,14 @@ ALLOWED        = set(int(x) for x in os.getenv("GATEWAY_ALLOWED_USERS", "").spli
 PROJECT_DIR    = Path(r"D:\um\pettycash\Petty-Cash-Receipt-to-Claim-Assistant-for-Accounting-Students")
 PYTHON         = PROJECT_DIR / ".venv/Scripts/python.exe"
 BRIDGE         = PROJECT_DIR / "hermes_bridge.py"
+sys.path.insert(0, str(PROJECT_DIR))
 # ─────────────────────────────────────────────────────────────────────────────
 
-# Session state keys
-STATE_IDLE      = "idle"
-STATE_VOUCHER   = "waiting_receipt"   # voucher received, waiting for receipt
-STATE_COMPLETE  = "complete"          # pair complete
+STATE_IDLE    = "idle"
+STATE_VOUCHER = "waiting_receipt"
 
 
 def run_cv_pipeline(image_path: str) -> dict:
-    """Run the real OpenCV + Tesseract pipeline via hermes_bridge.py"""
     result = subprocess.run(
         [str(PYTHON), str(BRIDGE), image_path],
         capture_output=True, text=True, timeout=60
@@ -43,8 +47,64 @@ def run_cv_pipeline(image_path: str) -> dict:
     return json.loads(result.stdout)
 
 
+
+
+def classify_document(data: dict) -> str:
+    """Classify CV output as voucher or receipt using field signals."""
+    fields = data.get("extracted_fields", {})
+    text   = json.dumps(data).lower()
+
+    receipt_score = 0
+    if fields.get("merchant"):       receipt_score += 3
+    if fields.get("receipt_no"):     receipt_score += 2
+    if fields.get("tax_myr"):        receipt_score += 2
+    if fields.get("payment_method"): receipt_score += 2
+    if any(k in text for k in ["receipt","resit","inv-","rc-"]):
+        receipt_score += 2
+
+    voucher_score = 0
+    if any(k in text for k in ["voucher","baucar","approved by","petty cash","baucar tunai kecil"]):
+        voucher_score += 3
+    if any(k in text for k in ["purpose","tujuan","description","penerangan"]):
+        voucher_score += 2
+    if any(k in text for k in ["requested by","diminta","authorized","diluluskan"]):
+        voucher_score += 2
+    if fields.get("description"): voucher_score += 1
+
+    if receipt_score > voucher_score:
+        return "receipt"
+    elif voucher_score > receipt_score:
+        return "voucher"
+    return "receipt" if fields.get("merchant") else "voucher"
+
+def get_blocking_issues(voucher_data: dict, receipt_data: dict) -> list:
+    v_fields  = voucher_data.get("extracted_fields", {})
+    r_fields  = receipt_data.get("extracted_fields", {})
+    v_missing = voucher_data.get("missing_fields", [])
+    r_missing = receipt_data.get("missing_fields", [])
+    v_amount  = v_fields.get("amount_myr", 0) or 0
+    r_amount  = r_fields.get("amount_myr", 0) or 0
+    vq        = voucher_data.get("cv_processing", {}).get("quality_label", "")
+    rq        = receipt_data.get("cv_processing", {}).get("quality_label", "")
+    sig_ok    = "signature" not in str(v_missing).lower()
+
+    blocking = []
+    if v_amount and r_amount and abs(v_amount - r_amount) >= 0.01:
+        blocking.append(f"Amount mismatch — voucher RM {v_amount:.2f} vs receipt RM {r_amount:.2f}")
+    if not sig_ok:
+        blocking.append("Voucher signature missing — get it signed before submitting")
+    if v_missing:
+        blocking.append(f"Voucher missing: {', '.join(v_missing)}")
+    if r_missing:
+        blocking.append(f"Receipt missing: {', '.join(r_missing)}")
+    if "blur" in vq.lower() or "poor" in vq.lower():
+        blocking.append("Voucher image quality poor — retake photo")
+    if "blur" in rq.lower() or "poor" in rq.lower():
+        blocking.append("Receipt image quality poor — retake photo")
+    return blocking
+
+
 def format_cv_report(data: dict, doc_type: str = "document") -> str:
-    """Format CV processing report"""
     cv         = data.get("cv_processing", {})
     fields     = data.get("extracted_fields", {})
     missing    = data.get("missing_fields", [])
@@ -53,15 +113,12 @@ def format_cv_report(data: dict, doc_type: str = "document") -> str:
     checklist  = data.get("ai_checklist", [])
     risk_flags = data.get("ai_risk_flags", [])
     conf       = data.get("field_confidence", {})
-
-    blur         = cv.get("blur_score", 0)
-    blur_label   = "Sharp" if blur > 100 else "Blurry"
-    brightness   = cv.get("brightness", 0)
-    bright_label = "Good" if 50 < brightness < 220 else ("Too bright" if brightness >= 220 else "Too dark")
-    steps        = cv.get("preprocessing", [])
-    steps_text   = "\n".join(f"   {i+1}. {s}" for i, s in enumerate(steps))
-    warnings     = ", ".join(cv.get("quality_warnings", [])) or "None"
-    status_label = "READY TO SUBMIT" if status == "Ready to Submit" else "NEEDS REVIEW"
+    blur       = cv.get("blur_score", 0)
+    brightness = cv.get("brightness", 0)
+    steps      = cv.get("preprocessing", [])
+    steps_text = "\n".join(f"   {i+1}. {s}" for i, s in enumerate(steps))
+    warnings   = ", ".join(cv.get("quality_warnings", [])) or "None"
+    status_lbl = "READY TO SUBMIT" if status == "Ready to Submit" else "NEEDS REVIEW"
 
     report = (
         f"CV PIPELINE REPORT — {doc_type.upper()}\n"
@@ -69,8 +126,8 @@ def format_cv_report(data: dict, doc_type: str = "document") -> str:
         "A. Image Preprocessing (OpenCV)\n"
         f"{steps_text}\n\n"
         "B. Image Quality Assessment\n"
-        f"   Blur score  : {blur:.1f} - {blur_label}\n"
-        f"   Brightness  : {brightness:.1f} - {bright_label}\n"
+        f"   Blur score  : {blur:.1f} - {'Sharp' if blur > 100 else 'Blurry'}\n"
+        f"   Brightness  : {brightness:.1f} - {'Good' if 50 < brightness < 220 else 'Check lighting'}\n"
         f"   OCR engine  : {cv.get('ocr_engine', 'tesseract').upper()}\n"
         f"   Quality     : {cv.get('quality_label', 'Unknown')}\n"
         f"   Warnings    : {warnings}\n\n"
@@ -79,128 +136,82 @@ def format_cv_report(data: dict, doc_type: str = "document") -> str:
         f"   Date        : {fields.get('date', 'Not found')} [{conf.get('date', '?')}]\n"
         f"   Amount      : {fields.get('amount_display', 'Not found')} [{conf.get('amount_myr', '?')}]\n"
         f"   Tax/SST     : {fields.get('tax_display', 'N/A')}\n"
-        f"   Payment     : {fields.get('payment_method', 'Not found')} [{conf.get('payment_method', '?')}]\n"
+        f"   Payment     : {fields.get('payment_method', 'Not found')}\n"
         f"   Receipt No  : {fields.get('receipt_no', 'Not found')}\n"
         f"   Category    : {fields.get('category', 'Not found')}\n\n"
         "D. Field Completeness Check\n"
-        f"   Missing fields : {', '.join(missing) if missing else 'None'}\n"
-        f"   Confidence     : {fields.get('confidence', 'Unknown')}\n"
-        f"   Readiness      : {score}%\n\n"
+        f"   Missing     : {', '.join(missing) if missing else 'None'}\n"
+        f"   Confidence  : {fields.get('confidence', 'Unknown')}\n"
+        f"   Readiness   : {score}%\n\n"
         "==========================\n"
-        f"STATUS: {status_label}\n"
+        f"STATUS: {status_lbl}\n"
         "==========================\n"
     )
-
     if checklist:
         report += "\nREVIEW CHECKLIST:\n"
         for item in checklist:
             report += f"   - {item}\n"
-
     if risk_flags:
         report += "\nRISK FLAGS:\n"
         for flag in risk_flags:
             report += f"   - {flag}\n"
-
     return report.strip()
 
 
 def format_pair_check(voucher_data: dict, receipt_data: dict) -> str:
-    """Format combined voucher + receipt pair check — the core accounting control"""
-    v_fields = voucher_data.get("extracted_fields", {})
-    r_fields = receipt_data.get("extracted_fields", {})
+    v = voucher_data.get("extracted_fields", {})
+    r = receipt_data.get("extracted_fields", {})
+    v_amount = v.get("amount_myr", 0) or 0
+    r_amount = r.get("amount_myr", 0) or 0
+    diff     = abs(v_amount - r_amount)
+    match_ok = diff < 0.01 and v_amount and r_amount
+    match_result = "PASS" if match_ok else f"FAIL — difference: RM {diff:.2f}"
     v_missing = voucher_data.get("missing_fields", [])
-    r_missing = receipt_data.get("extracted_fields", {})
-
-    v_amount = voucher_data.get("extracted_fields", {}).get("amount_myr", 0) or 0
-    r_amount = receipt_data.get("extracted_fields", {}).get("amount_myr", 0) or 0
-
-    # Amount match check
-    if v_amount and r_amount:
-        diff = abs(v_amount - r_amount)
-        if diff < 0.01:
-            match_result = "MATCH"
-            match_icon   = "PASS"
-        else:
-            match_result = f"MISMATCH — difference: RM {diff:.2f}"
-            match_icon   = "FAIL"
-    else:
-        match_result = "Cannot compare — amount not found in one or both documents"
-        match_icon   = "UNKNOWN"
-
-    # Signature check
-    v_sig = "Found" if "signature" not in str(v_missing).lower() else "Not found"
-
-    # All missing fields combined
-    all_missing = []
-    if v_missing:
-        all_missing += [f"Voucher: {f}" for f in v_missing]
-    r_missing_list = receipt_data.get("missing_fields", [])
-    if r_missing_list:
-        all_missing += [f"Receipt: {f}" for f in r_missing_list]
-
-    # Determine final status
-    blocking = []
-    if match_icon == "FAIL":
-        blocking.append("Amount mismatch between voucher and receipt")
-    if v_sig == "Not found":
-        blocking.append("Voucher signature missing")
-    if all_missing:
-        blocking.append(f"Missing fields: {', '.join(all_missing)}")
-    v_quality = voucher_data.get("cv_processing", {}).get("quality_label", "")
-    r_quality = receipt_data.get("cv_processing", {}).get("quality_label", "")
-    if "blur" in v_quality.lower() or "poor" in v_quality.lower():
-        blocking.append("Voucher image quality poor — retake photo")
-    if "blur" in r_quality.lower() or "poor" in r_quality.lower():
-        blocking.append("Receipt image quality poor — retake photo")
-
-    final_status = "READY TO SUBMIT" if not blocking else "NEEDS REVIEW"
+    r_missing = receipt_data.get("missing_fields", [])
+    sig_ok    = "signature" not in str(v_missing).lower()
+    blocking  = get_blocking_issues(voucher_data, receipt_data)
+    status    = "READY TO SUBMIT" if not blocking else "NEEDS REVIEW"
 
     report = (
         "PETTY CASH CLAIM CHECK REPORT\n"
         "==============================\n\n"
         "VOUCHER\n"
-        f"   Date         : {v_fields.get('date', 'Not found')}\n"
-        f"   Claimed Amt  : {v_fields.get('amount_display', 'Not found')}\n"
-        f"   Purpose      : {v_fields.get('description', v_fields.get('category', 'Not found'))}\n"
-        f"   Signature    : {v_sig}\n"
-        f"   Image Quality: {v_quality or 'Unknown'}\n\n"
+        f"   Date         : {v.get('date', 'Not found')}\n"
+        f"   Claimed Amt  : {v.get('amount_display', 'Not found')}\n"
+        f"   Purpose      : {v.get('description', v.get('category', 'Not found'))}\n"
+        f"   Signature    : {'Found' if sig_ok else 'Not found'}\n"
+        f"   Quality      : {voucher_data.get('cv_processing', {}).get('quality_label', 'Unknown')}\n\n"
         "RECEIPT\n"
-        f"   Merchant     : {r_fields.get('merchant', 'Not found')}\n"
-        f"   Date         : {r_fields.get('date', 'Not found')}\n"
-        f"   Receipt Amt  : {r_fields.get('amount_display', 'Not found')}\n"
-        f"   Tax/SST      : {r_fields.get('tax_display', 'N/A')}\n"
-        f"   Payment      : {r_fields.get('payment_method', 'Not found')}\n"
-        f"   Image Quality: {r_quality or 'Unknown'}\n\n"
+        f"   Merchant     : {r.get('merchant', 'Not found')}\n"
+        f"   Date         : {r.get('date', 'Not found')}\n"
+        f"   Receipt Amt  : {r.get('amount_display', 'Not found')}\n"
+        f"   Tax/SST      : {r.get('tax_display', 'N/A')}\n"
+        f"   Payment      : {r.get('payment_method', 'Not found')}\n"
+        f"   Quality      : {receipt_data.get('cv_processing', {}).get('quality_label', 'Unknown')}\n\n"
         "AMOUNT MATCH\n"
-        f"   Voucher amount : RM {v_amount:.2f}\n"
-        f"   Receipt amount : RM {r_amount:.2f}\n"
-        f"   Result         : {match_icon} — {match_result}\n\n"
-        f"MISSING FIELDS : {', '.join(all_missing) if all_missing else 'None'}\n\n"
+        f"   Voucher      : RM {v_amount:.2f}\n"
+        f"   Receipt      : RM {r_amount:.2f}\n"
+        f"   Result       : {match_result}\n\n"
         "==============================\n"
-        f"FINAL STATUS: {final_status}\n"
+        f"FINAL STATUS: {status}\n"
         "==============================\n"
     )
-
     if blocking:
-        report += "\nISSUES TO FIX BEFORE SUBMITTING:\n"
+        report += "\nISSUES TO FIX:\n"
         for i, issue in enumerate(blocking, 1):
             report += f"{i}. {issue}\n"
     else:
         report += (
             "\nWHAT TO DO NEXT\n"
-            "Your claim pair looks complete. You may proceed to:\n"
-            "1. Print or attach both documents together\n"
-            "2. Submit to your treasurer or admin for final approval\n"
-            "3. Use /claim to see your full claim summary\n"
-            "4. Use /export to download a CSV record\n"
+            "1. Attach receipt to petty cash voucher\n"
+            "2. Submit to treasurer or admin for final approval\n"
+            "3. Use /export to download CSV record\n"
         )
-
     report += "\nWarning: For human review only. This assistant does not approve claims."
     return report.strip()
 
 
 async def ask_hermes(cv_json: dict, context_note: str = "") -> str:
-    """Send CV result to Hermes/OpenRouter for natural language recommendation"""
     import httpx
     prompt = (
         "You are a petty cash document checker using the PettyCash Check skill.\n"
@@ -216,25 +227,90 @@ async def ask_hermes(cv_json: dict, context_note: str = "") -> str:
     async with httpx.AsyncClient() as client:
         response = await client.post(
             "https://openrouter.ai/api/v1/chat/completions",
-            headers={
-                "Authorization": f"Bearer {OPENROUTER_KEY}",
-                "Content-Type": "application/json"
-            },
-            json={
-                "model": "google/gemma-3-27b-it:free",
-                "messages": [{"role": "user", "content": prompt}]
-            },
+            headers={"Authorization": f"Bearer {OPENROUTER_KEY}", "Content-Type": "application/json"},
+            json={"model": "google/gemma-3-27b-it:free", "messages": [{"role": "user", "content": prompt}]},
             timeout=30
         )
         result = response.json()
         return result["choices"][0]["message"]["content"]
 
 
-async def process_image(update: Update, context: ContextTypes.DEFAULT_TYPE, doc_type: str) -> dict:
-    """Download image and run CV pipeline. Returns data dict."""
+async def send_annotated(update, data: dict, label: str):
+    annotated = data.get("annotated_image")
+    if annotated and Path(annotated).exists():
+        with open(annotated, "rb") as f:
+            await update.message.reply_photo(
+                photo=InputFile(f),
+                caption=f"Annotated image — {label} | Green: high | Amber: medium | Red: low confidence"
+            )
+
+
+async def send_report_card(update, context, voucher_data: dict, receipt_data: dict):
+    """Generate PNG report card and send to Telegram"""
+    try:
+        import importlib.util, sys as _sys
+        _spec = importlib.util.spec_from_file_location('report_card', str(PROJECT_DIR / 'report_card.py'))
+        _rc = importlib.util.module_from_spec(_spec)
+        _spec.loader.exec_module(_rc)
+        generate_report_card = _rc.generate_report_card
+    except ImportError:
+        # report_card.py not in path — skip silently
+        return
+
+    blocking = get_blocking_issues(voucher_data, receipt_data)
+    pair_status = "Ready to Submit" if not blocking else "Needs Review"
+    next_steps = (
+        ["Attach receipt to voucher", "Submit to treasurer", "Use /export for CSV record"]
+        if not blocking else []
+    )
+
+    try:
+        card_bytes = generate_report_card(
+            voucher_data, receipt_data, pair_status, blocking, next_steps
+        )
+        await update.message.reply_photo(
+            photo=InputFile(io.BytesIO(card_bytes), filename="claim_report.png"),
+            caption=f"Claim Check Report — {pair_status.upper()}\nFor human review only."
+        )
+    except Exception as e:
+        await update.message.reply_text(f"Report card error: {e}")
+
+    # Save to session
+    r_fields = receipt_data.get("extracted_fields", {})
+    claims = context.user_data.get("claims", [])
+    claims.append({
+        "voucher": voucher_data,
+        "receipt": receipt_data,
+        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "merchant": r_fields.get("merchant", "Unknown"),
+        "amount": r_fields.get("amount_myr", 0) or 0,
+        "amount_display": r_fields.get("amount_display", "RM ?"),
+        "status": pair_status,
+    })
+    context.user_data["claims"] = claims
+    context.user_data["current_voucher"] = voucher_data
+    context.user_data["current_receipt"] = receipt_data
+
+    # Hermes recommendation
+    try:
+        hermes_reply = await ask_hermes(
+            {"voucher": voucher_data, "receipt": receipt_data, "status": pair_status},
+            "A user submitted a petty cash voucher and receipt pair for checking."
+        )
+        await update.message.reply_text(f"Hermes Recommendation:\n\n{hermes_reply}")
+    except Exception:
+        pass
+
+    await update.message.reply_text(
+        f"Pair check complete — {pair_status}\n"
+        "Use /check for verdict | /claim for summary | /export for CSV"
+    )
+
+
+async def process_single_image(update, context, doc_type: str) -> dict:
     photo = update.message.photo[-1]
-    file = await context.bot.get_file(photo.file_id)
-    temp_dir = PROJECT_DIR / "temp" / "telegram_input"
+    file  = await context.bot.get_file(photo.file_id)
+    temp_dir   = PROJECT_DIR / "temp" / "telegram_input"
     temp_dir.mkdir(parents=True, exist_ok=True)
     image_path = temp_dir / f"img_{photo.file_unique_id}.jpg"
     await file.download_to_drive(str(image_path))
@@ -247,309 +323,268 @@ async def process_image(update: Update, context: ContextTypes.DEFAULT_TYPE, doc_
         "4. Field completeness check\n"
         "5. Generating annotated image..."
     )
-
-    data = run_cv_pipeline(str(image_path))
-    return data
-
-
-async def send_annotated(update: Update, data: dict, label: str):
-    """Send annotated image to Telegram if available"""
-    annotated = data.get("annotated_image")
-    if annotated and Path(annotated).exists():
-        with open(annotated, "rb") as f:
-            await update.message.reply_photo(
-                photo=InputFile(f),
-                caption=f"Annotated image — {label}\nGreen: high confidence | Amber: medium | Red: low"
-            )
+    return run_cv_pipeline(str(image_path))
 
 
 async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle single image — voucher first, then receipt"""
     user_id = update.effective_user.id
     if ALLOWED and user_id not in ALLOWED:
         await update.message.reply_text("Access denied.")
         return
 
+    # Skip if this is part of an album — handled by handle_album
+    if update.message.media_group_id:
+        await handle_album(update, context)
+        return
+
     state = context.user_data.get("state", STATE_IDLE)
 
-    # ── STATE: waiting for receipt after voucher ──────────────────────────────
     if state == STATE_VOUCHER:
-        await update.message.reply_text(
-            "Receipt received. Running CV pipeline and comparing with your voucher..."
-        )
-        data = await process_image(update, context, "receipt")
+        # Second image = receipt
+        await update.message.reply_text("Receipt received. Running CV pipeline...")
+        data = await process_single_image(update, context, "receipt")
         if "error" in data:
             await update.message.reply_text(f"CV pipeline error:\n{data['error']}")
             return
 
-        # Send receipt CV report
         report = format_cv_report(data, "receipt")
         await update.message.reply_text(report)
         await send_annotated(update, data, "Receipt")
 
-        # Store receipt data
-        context.user_data["current_receipt"] = data
-        context.user_data["state"] = STATE_COMPLETE
-
-        # Run pair check automatically
         voucher_data = context.user_data.get("current_voucher", {})
-        pair_report = format_pair_check(voucher_data, data)
+        pair_report  = format_pair_check(voucher_data, data)
         await update.message.reply_text(pair_report)
 
-        # Save to session claims list
-        claims = context.user_data.get("claims", [])
-        claims.append({
-            "voucher": voucher_data,
-            "receipt": data,
-            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M"),
-            "merchant": data.get("extracted_fields", {}).get("merchant", "Unknown"),
-            "amount": data.get("extracted_fields", {}).get("amount_myr", 0),
-            "amount_display": data.get("extracted_fields", {}).get("amount_display", "RM ?"),
-            "status": data.get("status", "Needs Review"),
-        })
-        context.user_data["claims"] = claims
-
-        # Hermes recommendation
-        try:
-            hermes_reply = await ask_hermes(
-                {"voucher": voucher_data, "receipt": data},
-                "A user submitted a voucher and receipt pair for petty cash claim checking."
-            )
-            await update.message.reply_text(f"Hermes Recommendation:\n\n{hermes_reply}")
-        except Exception:
-            pass
-
-        await update.message.reply_text(
-            "Pair check complete.\n"
-            "Use /check to see go/no-go verdict\n"
-            "Use /claim to see full claim summary\n"
-            "Use /summary to see all claims this session\n"
-            "Send another voucher image to start a new claim"
-        )
+        await send_report_card(update, context, voucher_data, data)
         context.user_data["state"] = STATE_IDLE
         return
 
-    # ── STATE: idle — treat image as voucher ─────────────────────────────────
-    await update.message.reply_text(
-        "Voucher received. Running CV pipeline..."
-    )
-    data = await process_image(update, context, "voucher")
+    # First image = voucher
+    await update.message.reply_text("Voucher received. Running CV pipeline...")
+    data = await process_single_image(update, context, "voucher")
     if "error" in data:
         await update.message.reply_text(f"CV pipeline error:\n{data['error']}")
         return
 
-    # Send voucher CV report
     report = format_cv_report(data, "voucher")
     await update.message.reply_text(report)
     await send_annotated(update, data, "Voucher")
 
-    # Store voucher and update state
-    context.user_data["current_voucher"] = data
-    context.user_data["state"] = STATE_VOUCHER
-
-    # Hermes recommendation on voucher alone
     try:
-        hermes_reply = await ask_hermes(
-            data,
-            "A user submitted a petty cash voucher image for checking."
-        )
+        hermes_reply = await ask_hermes(data, "A user submitted a petty cash voucher image.")
         await update.message.reply_text(f"Hermes:\n\n{hermes_reply}")
     except Exception:
         pass
 
+    context.user_data["current_voucher"] = data
+    context.user_data["state"] = STATE_VOUCHER
     await update.message.reply_text(
-        "Voucher processed. Now send the supporting RECEIPT image to complete the pair check."
+        "Voucher processed. Now send the supporting RECEIPT image.\n"
+        "Tip: You can also send BOTH images at once as an album."
     )
 
 
+async def handle_album(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle album — 2 images sent at once = voucher + receipt"""
+    user_id = update.effective_user.id
+    if ALLOWED and user_id not in ALLOWED:
+        return
+
+    group_id = update.message.media_group_id
+    groups   = context.user_data.setdefault("album_groups", {})
+
+    if group_id not in groups:
+        groups[group_id] = []
+    groups[group_id].append(update.message.photo[-1])
+
+    if len(groups[group_id]) < 2:
+        return  # Wait for second image to arrive
+
+    photos = groups[group_id][:2]
+    del groups[group_id]
+
+    await update.message.reply_text(
+        "Album received (2 images). Processing as voucher + receipt pair..."
+    )
+
+    results = []
+    labels_found = []
+    for i, photo in enumerate(photos):
+        file  = await context.bot.get_file(photo.file_id)
+        temp_dir   = PROJECT_DIR / "temp" / "telegram_input"
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        image_path = temp_dir / f"img_{photo.file_unique_id}.jpg"
+        await file.download_to_drive(str(image_path))
+
+        await update.message.reply_text(
+            f"Running CV pipeline on image {i+1}/2...\n"
+            "- OpenCV preprocessing\n- Tesseract OCR\n- Field completeness check"
+        )
+        data = run_cv_pipeline(str(image_path))
+        if "error" in data:
+            await update.message.reply_text(f"CV error on image {i+1}: {data['error']}")
+            return
+
+        # Auto-classify document type
+        doc_type = classify_document(data)
+        labels_found.append(doc_type)
+        await update.message.reply_text(f"Image {i+1}/2 identified as: {doc_type.upper()}")
+
+        report = format_cv_report(data, doc_type)
+        await update.message.reply_text(report)
+        await send_annotated(update, data, doc_type.title())
+        results.append((doc_type, data))
+
+    # Sort results so voucher is always first, receipt second
+    voucher_results = [(t,d) for t,d in results if t == "voucher"]
+    receipt_results = [(t,d) for t,d in results if t == "receipt"]
+
+    if not voucher_results or not receipt_results:
+        # Both classified same type — use order (first=voucher, second=receipt)
+        await update.message.reply_text(
+            "Note: Could not distinguish voucher from receipt automatically.\n"
+            "Treating first image as voucher and second as receipt."
+        )
+        voucher_data = results[0][1]
+        receipt_data = results[1][1]
+    else:
+        voucher_data = voucher_results[0][1]
+        receipt_data = receipt_results[0][1]
+    pair_report = format_pair_check(voucher_data, receipt_data)
+    await update.message.reply_text(pair_report)
+    await send_report_card(update, context, voucher_data, receipt_data)
+    context.user_data["state"] = STATE_IDLE
+
+
 async def handle_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/check — go/no-go verdict on the current pair"""
     voucher = context.user_data.get("current_voucher")
     receipt = context.user_data.get("current_receipt")
-
     if not voucher and not receipt:
-        await update.message.reply_text(
-            "No documents processed yet.\n"
-            "Send a voucher image first, then a receipt image."
-        )
+        await update.message.reply_text("No documents processed yet. Send a voucher image first.")
         return
-
     if voucher and not receipt:
-        await update.message.reply_text(
-            "Voucher received but receipt is missing.\n"
-            "Send the supporting receipt image to complete the check."
-        )
+        await update.message.reply_text("Voucher received but receipt is missing. Send the receipt image.")
         return
-
-    pair_report = format_pair_check(voucher, receipt)
-    await update.message.reply_text(f"GO/NO-GO VERDICT\n\n{pair_report}")
+    await update.message.reply_text(format_pair_check(voucher, receipt))
 
 
 async def handle_claim(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/claim — show full claim summary for current pair"""
     voucher = context.user_data.get("current_voucher")
     receipt = context.user_data.get("current_receipt")
-
     if not voucher or not receipt:
-        await update.message.reply_text(
-            "No complete claim pair found.\n"
-            "Send a voucher image then a receipt image to start."
-        )
+        await update.message.reply_text("No complete claim pair. Send voucher then receipt image.")
         return
-
     v = voucher.get("extracted_fields", {})
     r = receipt.get("extracted_fields", {})
-    v_amount = v.get("amount_myr", 0) or 0
-    r_amount = r.get("amount_myr", 0) or 0
-    match = "MATCH" if abs(v_amount - r_amount) < 0.01 else "MISMATCH"
-
+    v_amt = v.get("amount_myr", 0) or 0
+    r_amt = r.get("amount_myr", 0) or 0
+    match = "MATCH" if abs(v_amt - r_amt) < 0.01 else "MISMATCH"
     summary = (
         "CLAIM SUMMARY\n"
         "==============================\n"
-        f"Date checked  : {datetime.now().strftime('%Y-%m-%d %H:%M')}\n\n"
-        "VOUCHER DETAILS\n"
-        f"   Date        : {v.get('date', 'Not found')}\n"
-        f"   Amount      : {v.get('amount_display', 'Not found')}\n"
-        f"   Purpose     : {v.get('description', v.get('category', 'Not found'))}\n"
-        f"   Signature   : {'Present' if 'signature' not in str(voucher.get('missing_fields', [])).lower() else 'Missing'}\n\n"
-        "RECEIPT DETAILS\n"
-        f"   Merchant    : {r.get('merchant', 'Not found')}\n"
-        f"   Date        : {r.get('date', 'Not found')}\n"
-        f"   Amount      : {r.get('amount_display', 'Not found')}\n"
-        f"   Tax/SST     : {r.get('tax_display', 'N/A')}\n"
-        f"   Payment     : {r.get('payment_method', 'Not found')}\n"
-        f"   Category    : {r.get('category', 'Not found')}\n\n"
-        f"AMOUNT MATCH  : {match}\n"
-        f"   Voucher     : RM {v_amount:.2f}\n"
-        f"   Receipt     : RM {r_amount:.2f}\n\n"
-        f"FINAL STATUS  : {receipt.get('status', 'Needs Review').upper()}\n"
+        f"Checked : {datetime.now().strftime('%Y-%m-%d %H:%M')}\n\n"
+        "VOUCHER\n"
+        f"   Date    : {v.get('date','Not found')}\n"
+        f"   Amount  : {v.get('amount_display','Not found')}\n"
+        f"   Purpose : {v.get('description', v.get('category','Not found'))}\n\n"
+        "RECEIPT\n"
+        f"   Merchant: {r.get('merchant','Not found')}\n"
+        f"   Date    : {r.get('date','Not found')}\n"
+        f"   Amount  : {r.get('amount_display','Not found')}\n"
+        f"   Tax/SST : {r.get('tax_display','N/A')}\n"
+        f"   Payment : {r.get('payment_method','Not found')}\n"
+        f"   Category: {r.get('category','Not found')}\n\n"
+        f"AMOUNT MATCH : {match}\n"
+        f"   Voucher  : RM {v_amt:.2f}\n"
+        f"   Receipt  : RM {r_amt:.2f}\n\n"
+        f"STATUS : {receipt.get('status','Needs Review').upper()}\n"
         "==============================\n"
-        "Warning: For human review only. Submit to authorized personnel."
+        "Warning: For human review only."
     )
     await update.message.reply_text(summary)
 
 
 async def handle_summary(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/summary — all claims this session"""
     claims = context.user_data.get("claims", [])
     if not claims:
-        await update.message.reply_text(
-            "No claims processed this session.\n"
-            "Send a voucher image to start."
-        )
+        await update.message.reply_text("No claims this session. Send a voucher image to start.")
         return
-
-    float_amount = context.user_data.get("float", 0)
-    total = sum(c.get("amount", 0) for c in claims)
-    remaining = float_amount - total if float_amount else None
-
-    lines = ["SESSION SUMMARY\n" + "="*30]
+    float_amt = context.user_data.get("float", 0)
+    total     = sum(c.get("amount", 0) for c in claims)
+    lines     = ["SESSION SUMMARY\n" + "="*30]
     for i, c in enumerate(claims, 1):
         icon = "OK" if c.get("status") == "Ready to Submit" else "!!"
-        lines.append(
-            f"{i}. [{icon}] {c.get('merchant', 'Unknown')}\n"
-            f"   {c.get('amount_display', 'RM ?')} — {c.get('timestamp', '')}"
-        )
-
-    lines.append(f"\n{'='*30}")
-    lines.append(f"Total claimed : RM {total:.2f}")
-    if float_amount:
-        lines.append(f"Float amount  : RM {float_amount:.2f}")
-        lines.append(f"Remaining     : RM {remaining:.2f}")
-    lines.append("\nUse /export to download CSV")
-
+        lines.append(f"{i}. [{icon}] {c.get('merchant','Unknown')}\n"
+                     f"   {c.get('amount_display','RM ?')} — {c.get('timestamp','')}")
+    lines.append(f"\n{'='*30}\nTotal claimed : RM {total:.2f}")
+    if float_amt:
+        lines.append(f"Float amount  : RM {float_amt:.2f}")
+        lines.append(f"Remaining     : RM {float_amt - total:.2f}")
+    lines.append("Use /export to download CSV")
     await update.message.reply_text("\n".join(lines))
 
 
 async def handle_export(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/export — export claims as CSV"""
     claims = context.user_data.get("claims", [])
     if not claims:
-        await update.message.reply_text("No claims to export. Process some receipts first.")
+        await update.message.reply_text("No claims to export.")
         return
-
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow([
-        "No", "Timestamp", "Merchant", "Date", "Amount (RM)",
-        "Tax/SST", "Payment", "Category", "Status", "Missing Fields"
-    ])
-
+    writer.writerow(["No","Timestamp","Merchant","Date","Amount (RM)","Tax/SST","Payment","Category","Status","Missing Fields"])
     for i, c in enumerate(claims, 1):
         r = c.get("receipt", {}).get("extracted_fields", {})
         missing = c.get("receipt", {}).get("missing_fields", [])
-        writer.writerow([
-            i,
-            c.get("timestamp", ""),
-            r.get("merchant", ""),
-            r.get("date", ""),
-            r.get("amount_myr", ""),
-            r.get("tax_myr", ""),
-            r.get("payment_method", ""),
-            r.get("category", ""),
-            c.get("status", ""),
-            "; ".join(missing) if missing else ""
-        ])
-
+        writer.writerow([i, c.get("timestamp",""), r.get("merchant",""), r.get("date",""),
+                         r.get("amount_myr",""), r.get("tax_myr",""), r.get("payment_method",""),
+                         r.get("category",""), c.get("status",""), "; ".join(missing)])
     output.seek(0)
-    filename = f"petty_cash_claims_{datetime.now().strftime('%Y%m%d_%H%M')}.csv"
+    fname = f"petty_cash_{datetime.now().strftime('%Y%m%d_%H%M')}.csv"
     await update.message.reply_document(
-        document=InputFile(io.BytesIO(output.getvalue().encode("utf-8")), filename=filename),
+        document=InputFile(io.BytesIO(output.getvalue().encode("utf-8")), filename=fname),
         caption="Petty cash claims export. For human review and record-keeping only."
     )
 
 
 async def handle_float(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/float <amount> — set starting petty cash float"""
     args = context.args
     if not args:
         current = context.user_data.get("float", 0)
-        await update.message.reply_text(
-            f"Current float: RM {current:.2f}\n"
-            "Usage: /float <amount>\nExample: /float 200"
-        )
+        await update.message.reply_text(f"Current float: RM {current:.2f}\nUsage: /float <amount>")
         return
     try:
-        amount = float(args[0])
-        context.user_data["float"] = amount
-        await update.message.reply_text(f"Petty cash float set to RM {amount:.2f}")
+        context.user_data["float"] = float(args[0])
+        await update.message.reply_text(f"Petty cash float set to RM {float(args[0]):.2f}")
     except ValueError:
         await update.message.reply_text("Invalid amount. Example: /float 200")
 
 
 async def handle_reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/reset — clear session"""
     context.user_data.clear()
-    await update.message.reply_text(
-        "Session cleared. All claims and state reset.\n"
-        "Send a voucher image to start a new session."
-    )
+    await update.message.reply_text("Session cleared. Send a voucher image to start.")
 
 
 async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "PettyCash Check — CV Skill\n"
         "================================\n"
-        "I help accounting students check petty cash vouchers\n"
-        "and receipts before submission.\n\n"
-        "HOW TO USE\n"
-        "1. Send your VOUCHER image\n"
-        "2. Send your RECEIPT image\n"
-        "3. I run the full CV pipeline:\n"
-        "   - OpenCV preprocessing\n"
-        "   - Tesseract OCR\n"
-        "   - Field completeness check\n"
-        "   - Amount matching\n"
-        "   - Annotated image output\n"
-        "4. Get a Ready/Needs Review verdict\n\n"
+        "HOW TO USE\n\n"
+        "Option 1 — Step by step:\n"
+        "1. Send VOUCHER image\n"
+        "2. Send RECEIPT image\n"
+        "3. Get CV report + annotated image + PNG report card\n\n"
+        "Option 2 — Album (faster):\n"
+        "Select both images and send as album in one message\n"
+        "Bot processes both together automatically\n\n"
         "COMMANDS\n"
-        "/check  — Go/no-go verdict on current pair\n"
-        "/claim  — Full claim summary\n"
+        "/check   — Go/no-go verdict\n"
+        "/claim   — Full claim summary\n"
         "/summary — All claims this session\n"
-        "/export — Download CSV record\n"
+        "/export  — Download CSV record\n"
         "/float <amount> — Set petty cash float\n"
-        "/reset  — Clear session\n\n"
-        "Warning: For human review only.\n"
-        "This assistant never approves or rejects claims."
+        "/reset   — Clear session\n\n"
+        "Warning: For human review only. Never approves claims."
     )
 
 
