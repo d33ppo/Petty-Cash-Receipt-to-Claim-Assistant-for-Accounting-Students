@@ -49,6 +49,7 @@ def process_receipt_image(
         ocr_error = None
 
     claim = extract_receipt_claim(ocr_text, source_file=image_path.name)
+    claim.ocr_text = ocr_text
     if fallback_ocr_text and ocr_text == fallback_ocr_text:
         claim.notes.append("Demo fallback OCR text used because live OCR returned no text")
     if ocr_error:

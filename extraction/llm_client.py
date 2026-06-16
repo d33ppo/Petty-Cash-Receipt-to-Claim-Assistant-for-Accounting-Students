@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import date
 from typing import Any
 
 import requests
@@ -47,6 +48,7 @@ class OpenAICompatibleClient(LLMClient):
 
         prompt = {
             "task": "Clean and classify petty cash receipt fields from OCR text. Do not fabricate missing data.",
+            "current_date": date.today().isoformat(),
             "rules": [
                 "Return JSON only.",
                 "Use 'Needs review' when uncertain.",
@@ -54,27 +56,8 @@ class OpenAICompatibleClient(LLMClient):
                 "Do not approve or reject claims.",
                 "Write for Malaysian accounting students in simple language.",
                 "You must populate ai_category_reason, ai_review_checklist, ai_student_explanation, ai_suggested_purpose, and ai_risk_flags with meaningful content based on the OCR text. Do not leave them empty or generic.",
+                "Use the provided current_date as ground truth for any date-comparison reasoning (e.g. flagging a future-dated receipt). Do not rely on your own assumption of today's date, since your training data may be outdated.",
             ],
-            "required_json_keys": [
-                "merchant",
-                "receipt_no",
-                "date",
-                "amount_myr",
-                "tax_myr",
-                "payment_method",
-                "description",
-                "category",
-                "confidence",
-                "missing_fields",
-                "notes",
-                "ai_category_reason",
-                "ai_review_checklist",
-                "ai_student_explanation",
-                "ai_suggested_purpose",
-                "ai_risk_flags",
-            ],
-            "ocr_text": ocr_text[:6000],
-            "current_rule_based_claim": claim.model_dump(),
         }
 
         try:
@@ -109,36 +92,14 @@ class OpenAICompatibleClient(LLMClient):
 
         prompt = {
             "task": "Create a useful petty cash dashboard narrative for non-technical accounting students.",
+            "current_date": date.today().isoformat(),
             "rules": [
                 "Return JSON only.",
                 "Do not approve or reject claims.",
                 "Use simple Malaysian accounting language.",
                 "Focus on what humans should review before submitting a petty cash claim.",
                 "Do not fabricate missing fields.",
-            ],
-            "required_json_keys": [
-                "batch_summary",
-                "student_learning_note",
-                "action_items",
-                "spending_observations",
-                "review_warnings",
-            ],
-            "receipts": [
-                {
-                    "merchant": receipt.claim.merchant,
-                    "date": receipt.claim.date,
-                    "amount_myr": receipt.claim.amount_myr,
-                    "tax_myr": receipt.claim.tax_myr,
-                    "payment_method": receipt.claim.payment_method,
-                    "description": receipt.claim.description,
-                    "category": receipt.claim.category,
-                    "confidence": receipt.claim.confidence,
-                    "missing_fields": receipt.claim.missing_fields,
-                    "quality": receipt.quality.label,
-                    "quality_warnings": receipt.quality.warnings,
-                    "notes": receipt.claim.notes[:5],
-                }
-                for receipt in receipts
+                "Use the provided current_date as ground truth for any date-comparison reasoning. Do not rely on your own assumption of today's date.",
             ],
         }
 

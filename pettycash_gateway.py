@@ -341,16 +341,33 @@ async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state = context.user_data.get("state", STATE_IDLE)
 
     if state == STATE_VOUCHER:
-        # Second image = receipt
-        await update.message.reply_text("Receipt received. Running CV pipeline...")
-        data = await process_single_image(update, context, "receipt")
+        # Second image in this session -- but classify by content, not just
+        # sequence. The previous version hardcoded doc_type="receipt" here
+        # purely because it was the second image sent, which mislabeled a
+        # second voucher (e.g. sent by mistake, or session state left over
+        # from an earlier test) as a receipt regardless of its actual
+        # content.
+        await update.message.reply_text("Processing second image...")
+        data = await process_single_image(update, context, "document")
         if "error" in data:
             await update.message.reply_text(f"CV pipeline error:\n{data['error']}")
             return
 
-        report = format_cv_report(data, "receipt")
+        doc_type = data.get("document_type", "receipt")
+        report = format_cv_report(data, doc_type)
         await update.message.reply_text(report)
-        await send_annotated(update, data, "Receipt")
+        await send_annotated(update, data, doc_type.title())
+
+        if doc_type == "voucher":
+            # Got a second voucher instead of the expected receipt -- don't
+            # silently pair it as if it were the receipt.
+            await update.message.reply_text(
+                "This also looks like a voucher, not a receipt. "
+                "Send the RECEIPT image to complete the pair."
+            )
+            context.user_data["current_voucher"] = data
+            context.user_data["state"] = STATE_VOUCHER
+            return
 
         voucher_data = context.user_data.get("current_voucher", {})
         pair_report  = format_pair_check(voucher_data, data)
@@ -360,16 +377,28 @@ async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["state"] = STATE_IDLE
         return
 
-    # First image = voucher
-    await update.message.reply_text("Voucher received. Running CV pipeline...")
-    data = await process_single_image(update, context, "voucher")
+    # First image in this session -- classify by content rather than
+    # assuming voucher just because it arrived first.
+    await update.message.reply_text("Processing image...")
+    data = await process_single_image(update, context, "document")
     if "error" in data:
         await update.message.reply_text(f"CV pipeline error:\n{data['error']}")
         return
 
-    report = format_cv_report(data, "voucher")
+    doc_type = data.get("document_type", "voucher")
+    report = format_cv_report(data, doc_type)
     await update.message.reply_text(report)
-    await send_annotated(update, data, "Voucher")
+    await send_annotated(update, data, doc_type.title())
+
+    if doc_type == "receipt":
+        # Got a receipt first, before any voucher -- store it and wait for
+        # the voucher rather than mislabeling it.
+        context.user_data["current_receipt"] = data
+        await update.message.reply_text(
+            "This looks like a receipt, not a voucher. "
+            "Send the VOUCHER image to complete the pair, or send both as an album."
+        )
+        return
 
     try:
         hermes_reply = await ask_hermes(data, "A user submitted a petty cash voucher image.")
@@ -426,9 +455,17 @@ async def handle_album(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(f"CV error on image {i+1}: {data['error']}")
             return
 
-        # Auto-classify document type
-        doc_type = classify_document(data)
-        labels_found.append(doc_type)
+        # Use the document_type already determined by hermes_bridge.py,
+        # which classifies from actual OCR text content. The gateway's own
+        # classify_document(data) re-derived a guess from the *serialized
+        # JSON* of the result, which meant key names like "receipt_no" and
+        # "description" (present on every payload regardless of content,
+        # since they're schema field names) biased the score toward
+        # "receipt" even for genuine vouchers. That caused the CV Pipeline
+        # Report to disagree with the Pair Check report on the very same
+        # data.
+        doc_type = data.get("document_type", classify_document(data))
+        labels_found.append(doc_type) 
         await update.message.reply_text(f"Image {i+1}/2 identified as: {doc_type.upper()}")
 
         report = format_cv_report(data, doc_type)

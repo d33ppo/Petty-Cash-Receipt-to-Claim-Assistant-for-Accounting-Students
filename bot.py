@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from requests import session
 from telegram import Update
 from telegram.constants import ChatAction
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes, MessageHandler, filters
@@ -9,7 +10,7 @@ from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes, Messa
 from config import load_settings
 from extraction.llm_client import build_llm_client
 from extraction.status import compute_claim_status
-from extraction.voucher import looks_like_receipt_not_voucher
+from extraction.voucher import looks_like_receipt_not_voucher, looks_like_voucher_not_receipt
 from processor import process_receipt_image, process_voucher_image
 from reports.charts import category_totals, generate_spending_chart
 from reports.dashboard import generate_dashboard_html
@@ -220,8 +221,16 @@ async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     chat_id = update.effective_chat.id
     session = session_store.get(chat_id)
     await message.chat.send_action(ChatAction.UPLOAD_PHOTO)
+    media_group_id = message.media_group_id
+    claims_voucher_slot = False
     if session.expecting_voucher:
-        session.expecting_voucher = False
+        if media_group_id is None or media_group_id != getattr(session, "_voucher_claimed_group", None):
+            claims_voucher_slot = True
+            session.expecting_voucher = False
+            if media_group_id is not None:
+                session._voucher_claimed_group = media_group_id
+
+    if claims_voucher_slot:
         try:
             image_path = await download_image(update, context, session.image_dir)
         except ValueError as exc:
@@ -278,6 +287,14 @@ async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         result = process_receipt_image(image_path, session.output_dir, settings)
     except Exception as exc:
         await message.reply_text(f"Could not process this receipt: {exc}")
+        return
+
+    ocr_text = getattr(result, "ocr_text", "") or ""
+    if looks_like_voucher_not_receipt(ocr_text):
+        await message.reply_text(
+            "⚠️ This looks like a petty cash voucher, not a receipt. "
+            "If you meant to submit a voucher for matching, use /voucher_image first, then send this photo."
+        )
         return
 
     session_store.add_receipt(chat_id, result)
