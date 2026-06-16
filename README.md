@@ -2,221 +2,258 @@
 
 Working prototype for the WID3013 Practical Computer Vision Skill Assignment.
 
-This project is a Telegram-first assistant that helps accounting students and junior petty cash users turn receipt or voucher photos into structured claim rows for human review. It is not a claim approval system.
+This repository helps users turn petty cash receipts and vouchers into structured claim data for human review. It is not an approval system.
+
+## What this project does
+
+The current system includes multiple runnable surfaces that share the same CV extraction core:
+
+- Core Telegram assistant in `bot.py` (receipt workflow + voucher matching)
+- Hermes bridge script in `hermes_bridge.py` (JSON output for external orchestration)
+- Optional gateway Telegram bot in `pettycash_gateway.py` (voucher+receipt pair check + PNG report card)
+- Local demo script in `demo_process.py`
+- File watcher utility in `watcher.py` (Hermes cache integration)
+
+Core pipeline capabilities:
+
+- OpenCV preprocessing (grayscale, denoise, CLAHE, threshold)
+- image quality checks (blur, brightness, contrast, resolution/crop warnings)
+- OCR via Tesseract (optional EasyOCR engine class exists)
+- rule-based receipt field extraction
+- voucher amount extraction and receipt-voucher matching
+- optional LLM refinement and dashboard insights
+- CSV export, chart generation, HTML dashboard output
+- optional PNG report card generation (gateway flow)
 
 ## Assignment relevance
 
-The prototype demonstrates a practical computer vision skill for non-technical users:
+This prototype demonstrates practical CV skill design for non-technical accounting users:
 
-- receipt image upload through Telegram
-- OpenCV preprocessing for OCR
-- blur, brightness, contrast, and resolution checks
-- OCR text extraction through a modular OCR engine
-- rule-based accounting field extraction
-- optional LLM cleanup/classification after OCR exists
-- AI-generated category reasons, review checklists, student explanations, and purpose suggestions
-- CSV export and category spending chart generation
-- HTML dashboard export with diagrams and plain-language insights
-- OpenClaw/Hermes-style skill description in `skills/petty-cash-receipt-assistant/SKILL.md`
+- image intake via Telegram
+- deterministic CV + OCR pipeline first
+- explainable field extraction and missing-field flags
+- review-first output (never auto-approves claims)
+- export-ready outputs for class/report workflows
 
-## What it extracts
+## Extracted claim fields
 
-- merchant/payee name
-- receipt or voucher number
+- merchant/payee
+- receipt/voucher number
 - date
-- total amount in RM/MYR
-- tax, SST, service tax, or cukai if visible
+- total amount (RM/MYR)
+- tax/SST (if visible)
 - payment method
-- description/purpose
-- expense category
-- confidence level
-- missing fields and review notes
+- category and description/purpose
+- confidence and field completeness
+- missing fields and notes
 
-Malaysia-specific defaults include RM/MYR currency, Malay receipt keywords such as `Resit`, `Jumlah`, `Tunai`, and expense categories such as Stationery, Printing & Photocopy, Refreshment, Transport / Grab / Parking, Office Supplies, Event Materials, Meals, and Miscellaneous.
+Malaysia-oriented heuristics are included (RM/MYR, Malay receipt keywords, local category mapping).
+
+## Requirements
+
+- Python 3.10+
+- Tesseract OCR binary installed on host machine
+- Dependencies from `requirements.txt`
+
+### Python dependencies in `requirements.txt`
+
+- `python-telegram-bot>=21.0`
+- `opencv-python>=4.9.0`
+- `pytesseract>=0.3.10`
+- `pandas>=2.0.0`
+- `matplotlib>=3.8.0`
+- `pydantic>=2.6.0`
+- `python-dotenv>=1.0.0`
+- `requests>=2.31.0`
+- `numpy>=1.26.0`
+- `Pillow>=10.0.0`
+
+### Extra runtime modules used by optional scripts
+
+- `httpx` (used in `pettycash_gateway.py`)
+- `watchdog` (used in `watcher.py`)
+
+Install them if you plan to run those scripts:
+
+```powershell
+pip install httpx watchdog
+```
 
 ## Setup
 
-Create and activate a virtual environment:
-
 ```powershell
-cd petty-cash-assistant
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-Install the Tesseract OCR desktop binary:
+Install Tesseract OCR:
 
-- Windows: install from the UB Mannheim Tesseract build, then make sure `tesseract.exe` is on PATH.
+- Windows: install Tesseract (for example UB Mannheim build) and ensure `tesseract.exe` is available
 - macOS: `brew install tesseract`
 - Ubuntu/Debian: `sudo apt-get install tesseract-ocr`
 
-The Python package `pytesseract` is only a wrapper. The external Tesseract binary is still required for OCR.
-
-`OCR_ENGINE=tesseract` is the default. On Windows, the app auto-detects `C:\Program Files\Tesseract-OCR\tesseract.exe`. If your install is somewhere else, set `TESSERACT_CMD` in `.env`, for example:
+If needed, set explicit path in `.env`:
 
 ```env
 TESSERACT_CMD=C:\Program Files\Tesseract-OCR\tesseract.exe
 ```
 
-The code also has an `easyocr` engine class, but EasyOCR is not installed by default because it is heavier and can download model files on first use.
+## Environment variables
 
-## Telegram bot token
-
-1. Open Telegram and search for `@BotFather`.
-2. Send `/newbot`.
-3. Follow the prompts to choose a bot name and username.
-4. Copy the bot token.
-5. Create `.env` from the example:
-
-```powershell
-Copy-Item .env.example .env
-```
-
-6. Put the token in `.env`:
+### Core assistant (`bot.py`)
 
 ```env
-TELEGRAM_BOT_TOKEN=123456:your_bot_token_here
+TELEGRAM_BOT_TOKEN=
 OCR_ENGINE=tesseract
 TESSERACT_CMD=
 LLM_PROVIDER=mock
+ILMU_API_KEY=
+ILMU_BASE_URL=
+ILMU_CHAT_COMPLETIONS_URL=
+ILMU_MODEL=
+OPENAI_COMPATIBLE_API_KEY=
+OPENAI_COMPATIBLE_BASE_URL=
+OPENAI_COMPATIBLE_MODEL=
+TEMP_DIR=temp
+RETAIN_RECEIPTS=false
+SIGNATURE_CHECK_ENABLED=false
 ```
 
-## LLM configuration
-
-The basic demo runs without a paid API because `LLM_PROVIDER=mock` uses rule-based extraction only.
-
-Supported provider values:
-
-- `mock`: no network call; rule-based extraction only
-- `ilmu`: uses `ILMU_API_KEY`, `ILMU_BASE_URL`, and `ILMU_MODEL`
-- `openai_compatible`: uses `OPENAI_COMPATIBLE_API_KEY`, `OPENAI_COMPATIBLE_BASE_URL`, and `OPENAI_COMPATIBLE_MODEL`
-
-For ILMU, set:
+### Gateway bot (`pettycash_gateway.py`)
 
 ```env
-LLM_PROVIDER=ilmu
-ILMU_API_KEY=your_key_here
-ILMU_BASE_URL=https://api.ilmu.ai/v1
-ILMU_MODEL=nemo-super
+GATEWAY_BOT_TOKEN=
+GATEWAY_OPENROUTER_KEY=
+GATEWAY_ALLOWED_USERS=
 ```
 
-The client calls `ILMU_BASE_URL + /chat/completions` by default, so the example above posts to `https://api.ilmu.ai/v1/chat/completions`. If ILMU gives you a different exact route, set `ILMU_CHAT_COMPLETIONS_URL=` and it will override the derived route.
+`GATEWAY_ALLOWED_USERS` is a comma-separated list of Telegram user IDs (optional access control).
 
-Where ILMU is used:
+## Run modes
 
-- after OCR text exists, to refine/clean extracted claim fields
-- to explain why a category was chosen
-- to suggest a clearer claim purpose/description
-- to produce a human review checklist for each receipt
-- to write plain-language dashboard insights for non-technical users
-
-ILMU is not used as the only computer vision component. OpenCV preprocessing and Tesseract OCR still happen first.
-
-## Run the Telegram bot
+## 1) Core Telegram assistant
 
 ```powershell
 python bot.py
 ```
 
-Open your Telegram bot and try:
+Main commands:
 
-1. `/start`
-2. Send one receipt image.
-3. Send another receipt image.
-4. `/summary`
-5. `/dashboard`
-6. `/export`
-7. `/reset`
+- `/start`
+- `/help`
+- `/float <amount>`
+- `/summary`
+- `/dashboard`
+- `/export`
+- `/check`
+- `/claim`
+- `/voucher <amount>`
+- `/voucher_image`
+- `/reset`
 
-Telegram commands:
+Typical flow:
 
-- `/start`: explain the assistant and workflow
-- `/help`: show help
-- `/summary`: quick text summary with totals, category breakdown, missing fields, and chart image
-- `/dashboard`: send a standalone HTML dashboard with diagrams, review status, receipt table, and non-technical insights
-- `/export`: send CSV claim table
-- `/reset`: clear the current session
+1. Send receipt image.
+2. Read verdict card and status reasons.
+3. Optionally match voucher with `/voucher <amount>` or `/voucher_image`.
+4. Use `/check` then `/claim` or `/export`.
 
-## Local demo without Telegram
-
-Run:
+## 2) Local demo
 
 ```powershell
 python -m demo_process samples/sample_receipt.jpg
 ```
 
-If `samples/sample_receipt.jpg` does not exist, the demo script creates a synthetic receipt image and processes it. Outputs are written under `temp/demo/`.
+Outputs are written to `temp/demo/`.
 
-## Sample Telegram output
+## 3) Hermes bridge (JSON contract)
 
-```text
-Receipt processed ✅
-
-Merchant/Payee: KEDAI ALAT TULIS MAJU
-Date: 19/05/2026
-Total: RM 35.48
-Tax/SST: RM 1.98
-Category: Stationery
-Quality: Good
-Confidence: High
-
-Missing or uncertain fields:
-- None
-
-Suggested claim row:
-Date | Merchant/Payee | Description | Category | Amount (RM) | Tax/SST | Notes
-19/05/2026 | KEDAI ALAT TULIS MAJU | Stationery claim from KEDAI ALAT TULIS MAJU | Stationery | 35.48 | 1.98 | Prepared for human review
+```powershell
+python hermes_bridge.py <image_path>
 ```
 
-## Folder structure
+Returns structured JSON with CV metadata, extracted fields, confidence, readiness, and status.
 
-```text
-petty-cash-assistant/
-  README.md
-  .env.example
-  requirements.txt
-  bot.py
-  config.py
-  processor.py
-  session_store.py
-  demo_process.py
-  cv/
-    preprocess.py
-    quality.py
-    annotate.py
-  ocr/
-    engine.py
-  extraction/
-    rule_based.py
-    llm_client.py
-    schema.py
-    categorizer.py
-  reports/
-    export_csv.py
-    charts.py
-    dashboard.py
-  skills/
-    petty-cash-receipt-assistant/
-      SKILL.md
-  samples/
-    README.md
+## 4) Gateway bot (pair check + PNG report card)
+
+```powershell
+pip install httpx watchdog
+python pettycash_gateway.py
 ```
 
-## Limitations
+Supports:
 
-- OCR quality depends heavily on the receipt photo and the installed Tesseract binary.
-- Handwritten receipts, crumpled receipts, glare, shadows, and cropped totals may need manual correction.
-- The assistant prepares claim data only. It must not approve, reject, or certify a claim.
-- The rule-based extraction is intentionally simple and may mark fields as `Needs review`.
-- ILMU endpoint details must be supplied through environment variables when available.
+- voucher then receipt step-by-step
+- sending two photos as an album
+- pair match report + PNG report card + optional Hermes recommendation text
 
-## Future work
+## 5) Watcher utility
 
-- Add PaddleOCR or EasyOCR as a selectable OCR backend.
-- Add receipt deskewing and perspective correction.
-- Add a manual correction step in Telegram.
-- Add persistent storage only when explicit consent/configuration is provided.
-- Add better Malaysian vendor/category examples from real class data.
-- Add spreadsheet template export for petty cash claim forms.
+```powershell
+pip install watchdog
+python watcher.py
+```
+
+Watches Hermes cache folder for new images and writes latest bridge JSON output.
+
+## Output artifacts
+
+Depending on flow, the system can generate:
+
+- Telegram verdict cards
+- annotated OCR image
+- CSV claim export
+- category spending chart (PNG)
+- standalone dashboard HTML
+- per-receipt JSON result files
+- PNG report card (gateway path)
+
+Common output folders:
+
+- `temp/sessions/<chat_id>/images/`
+- `temp/sessions/<chat_id>/outputs/`
+- `temp/demo/`
+- `temp/hermes_output/`
+- `temp/telegram_input/`
+
+## Project structure
+
+```text
+.
+├── bot.py
+├── config.py
+├── demo_process.py
+├── hermes_bridge.py
+├── pettycash_gateway.py
+├── processor.py
+├── report_card.py
+├── session_store.py
+├── watcher.py
+├── cv/
+├── extraction/
+├── ocr/
+├── reports/
+├── skills/
+└── temp/
+```
+
+## Human review boundary
+
+This assistant prepares claim data and review guidance. It does not approve, reject, or certify claims.
+
+## Known limitations
+
+- OCR is sensitive to blur, glare, crop, skew, and low-light images.
+- Signature check is a simple ink-density heuristic, not identity verification.
+- Voucher/receipt auto-classification in gateway flow is heuristic.
+- Session data is in-memory plus temp files (no persistent DB).
+- No formal automated test suite or CI pipeline yet.
+
+## Suggested next improvements
+
+- Add tests for extraction, status logic, and report generation.
+- Add deskew/perspective correction before OCR.
+- Pin optional dependencies (`httpx`, `watchdog`) in project dependency files.
+- Add sample `.env` entries for gateway mode.
